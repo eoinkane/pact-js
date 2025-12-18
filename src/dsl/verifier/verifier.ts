@@ -16,6 +16,9 @@ import ConfigurationError from '../../errors/configurationError';
 import { localAddresses } from '../../common/net';
 import { createProxy, waitForServerReady } from './proxy';
 import { VerifierOptions } from './types';
+import { loadPacts } from './filter/pactLoader';
+import { filterPacts } from './filter/pactFilter';
+import { writeTempPacts, TempPactFiles } from './filter/tempPactWriter';
 
 export class Verifier {
   private address = 'http://127.0.0.1';
@@ -27,6 +30,8 @@ export class Verifier {
   private config: VerifierOptions;
 
   private deprecatedFields: string[] = ['providerStatesSetupUrl'];
+
+  private tempPactFiles?: TempPactFiles;
 
   constructor(config: VerifierOptions) {
     this.config = config;
@@ -79,13 +84,18 @@ export class Verifier {
    *
    * @param config
    */
-  public verifyProvider(): Promise<string> {
+  public async verifyProvider(): Promise<string> {
     logger.info('Verifying provider');
 
     if (isEmpty(this.config)) {
       return Promise.reject(
         new ConfigurationError('No configuration provided to verifier')
       );
+    }
+
+    // Apply pact filtering if configured
+    if (this.config.pactFilter && this.config.pactUrls) {
+      await this.applyPactFilter();
     }
 
     // Start the verification CLI proxy server
@@ -108,13 +118,63 @@ export class Verifier {
       .then((result) => {
         logger.trace('Verification completed, closing server');
         server.close();
+        this.cleanupTempPacts();
         return result;
       })
       .catch((e) => {
         logger.trace(`Verification failed(${e.message}), closing server`);
         server.close();
+        this.cleanupTempPacts();
         throw e;
       });
+  }
+
+  /**
+   * Apply pact filter by loading, filtering, and replacing pact URLs with temp files
+   * @private
+   */
+  private async applyPactFilter(): Promise<void> {
+    if (!this.config.pactFilter || !this.config.pactUrls) {
+      return;
+    }
+
+    logger.info('Applying pact filter');
+
+    try {
+      // Load pacts from configured URLs
+      const pacts = await loadPacts(this.config.pactUrls);
+
+      // Filter pacts based on interaction type
+      const filteredPacts = filterPacts(pacts, this.config.pactFilter);
+
+      if (filteredPacts.length === 0) {
+        logger.warn(
+          'All pacts were filtered out - no interactions match the filter criteria'
+        );
+      }
+
+      // Write filtered pacts to temp files
+      this.tempPactFiles = writeTempPacts(filteredPacts);
+
+      // Replace pactUrls with temp file paths
+      this.config.pactUrls = this.tempPactFiles.paths;
+
+      logger.info('Pact filter applied successfully');
+    } catch (error) {
+      logger.error(`Failed to apply pact filter: ${error}`);
+      throw new ConfigurationError(`Failed to apply pact filter: ${error}`);
+    }
+  }
+
+  /**
+   * Clean up temporary pact files created during filtering
+   * @private
+   */
+  private cleanupTempPacts(): void {
+    if (this.tempPactFiles) {
+      this.tempPactFiles.cleanup();
+      this.tempPactFiles = undefined;
+    }
   }
 
   // Run the Verification CLI process

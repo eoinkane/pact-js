@@ -82,7 +82,13 @@ export type PactNodeVerificationExcludedOptions = Pick<
 >;
 
 export type PactMessageProviderOptions = PactNodeVerificationExcludedOptions &
-  MessageProviderOptions;
+  MessageProviderOptions & {
+    /**
+     * Optional filter to include/exclude interactions by type
+     * Allows providers to filter out specific interaction types during verification
+     */
+    pactFilter?: import('./verifier/filter/types').PactFilterOptions;
+  };
 
 export interface MessageConsumerOptions {
   // The name of the consumer

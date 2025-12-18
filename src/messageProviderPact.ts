@@ -18,6 +18,10 @@ import {
 } from './dsl/message';
 import logger, { setLogLevel } from './common/logger';
 import { PactMessageProviderOptions } from './dsl/options';
+import { loadPacts } from './dsl/verifier/filter/pactLoader';
+import { filterPacts } from './dsl/verifier/filter/pactFilter';
+import { writeTempPacts, TempPactFiles } from './dsl/verifier/filter/tempPactWriter';
+import ConfigurationError from './errors/configurationError';
 
 // Listens for the server start event
 // Converts event Emitter to a Promise
@@ -62,6 +66,8 @@ export const providerWithMetadata =
  * of the interaction to respond - just in this case, not immediately.
  */
 export class MessageProviderPact {
+  private tempPactFiles?: TempPactFiles;
+
   constructor(private config: PactMessageProviderOptions) {
     if (config.logLevel && !isEmpty(config.logLevel)) {
       serviceFactory.logLevel(config.logLevel);
@@ -74,8 +80,13 @@ export class MessageProviderPact {
   /**
    * Verify a Message Provider.
    */
-  public verify(): Promise<unknown> {
+  public async verify(): Promise<unknown> {
     logger.info('Verifying message');
+
+    // Apply pact filtering if configured
+    if (this.config.pactFilter && this.config.pactUrls) {
+      await this.applyPactFilter();
+    }
 
     // Start the verification CLI proxy server
     const app = this.setupProxyApplication();
@@ -87,13 +98,63 @@ export class MessageProviderPact {
       .then(
         (result) => {
           server.close();
+          this.cleanupTempPacts();
           return result;
         },
         (err) => {
           server.close();
+          this.cleanupTempPacts();
           throw err;
         }
       );
+  }
+
+  /**
+   * Apply pact filter by loading, filtering, and replacing pact URLs with temp files
+   * @private
+   */
+  private async applyPactFilter(): Promise<void> {
+    if (!this.config.pactFilter || !this.config.pactUrls) {
+      return;
+    }
+
+    logger.info('Applying pact filter');
+
+    try {
+      // Load pacts from configured URLs
+      const pacts = await loadPacts(this.config.pactUrls);
+
+      // Filter pacts based on interaction type
+      const filteredPacts = filterPacts(pacts, this.config.pactFilter);
+
+      if (filteredPacts.length === 0) {
+        logger.warn(
+          'All pacts were filtered out - no interactions match the filter criteria'
+        );
+      }
+
+      // Write filtered pacts to temp files
+      this.tempPactFiles = writeTempPacts(filteredPacts);
+
+      // Replace pactUrls with temp file paths
+      this.config.pactUrls = this.tempPactFiles.paths;
+
+      logger.info('Pact filter applied successfully');
+    } catch (error) {
+      logger.error(`Failed to apply pact filter: ${error}`);
+      throw new ConfigurationError(`Failed to apply pact filter: ${error}`);
+    }
+  }
+
+  /**
+   * Clean up temporary pact files created during filtering
+   * @private
+   */
+  private cleanupTempPacts(): void {
+    if (this.tempPactFiles) {
+      this.tempPactFiles.cleanup();
+      this.tempPactFiles = undefined;
+    }
   }
 
   // Run the Verification CLI process
